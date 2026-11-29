@@ -1,9 +1,10 @@
 import {
-  pcb_fabricator_extra_charge_warning,
   type AnyCircuitElement,
   type PcbBoard,
   type PcbFabricatorExtraChargeWarning,
+  pcb_fabricator_extra_charge_warning,
 } from "circuit-json"
+import { resolveBoardVias } from "./resolve-board-vias"
 
 export interface FabricatorDrcParams {
   /** Board subtree in Circuit JSON world coordinates: +X right, +Y up, +Z above; positions and distances in mm. */
@@ -23,14 +24,7 @@ const presetAliases = {
   jlcpcb_standard: "jlcpcb_standard_20260912",
 } as const
 
-function resolvePreset(name: string) {
-  const resolved = Object.hasOwn(presetAliases, name)
-    ? presetAliases[name as keyof typeof presetAliases]
-    : name
-  return Object.hasOwn(fabricatorPresets, resolved)
-    ? fabricatorPresets[resolved as keyof typeof fabricatorPresets]
-    : undefined
-}
+const DIAMETER_EPSILON = 1e-9
 
 /** Generate surcharge diagnostics without modifying geometry or input records. */
 export function runDrcChecks({
@@ -38,21 +32,35 @@ export function runDrcChecks({
   fabricatorPreset,
   pcbBoardId,
 }: FabricatorDrcParams): PcbFabricatorExtraChargeWarning[] {
-  const preset = resolvePreset(fabricatorPreset)
+  const resolvedPresetName = Object.hasOwn(presetAliases, fabricatorPreset)
+    ? presetAliases[fabricatorPreset as keyof typeof presetAliases]
+    : fabricatorPreset
+  const preset = Object.hasOwn(fabricatorPresets, resolvedPresetName)
+    ? fabricatorPresets[resolvedPresetName as keyof typeof fabricatorPresets]
+    : undefined
   if (!preset) return []
+
+  const scoped = resolveBoardVias(circuitJson, pcbBoardId)
+  if (!scoped) return []
+
   const threshold = preset.minimumViaHoleDiameterWithoutExtraCharge
-  const smallVias = circuitJson
-    .filter((element) => element.type === "pcb_via")
-    .filter((via) => via.hole_diameter < threshold)
-  if (smallVias.length === 0) return []
+  const smallViaIds: string[] = []
+  for (const candidateVia of scoped.vias) {
+    if (candidateVia.hole_diameter < threshold - DIAMETER_EPSILON) {
+      smallViaIds.push(candidateVia.pcb_via_id)
+    }
+  }
+  if (smallViaIds.length === 0) return []
 
   return [
     pcb_fabricator_extra_charge_warning.parse({
       type: "pcb_fabricator_extra_charge_warning",
+      pcb_fabricator_extra_charge_warning_id: `pcb_fabricator_extra_charge_warning_${pcbBoardId}_via_hole_diameter`,
       fabricator_preset: fabricatorPreset,
       pcb_board_id: pcbBoardId,
-      pcb_via_ids: smallVias.map((via) => via.pcb_via_id),
-      message: `${fabricatorPreset}: ${smallVias.length} via(s) have a hole diameter below ${threshold} mm and incur an extra fabrication charge. Use a hole diameter of at least ${threshold} mm to avoid this charge.`,
+      subcircuit_id: scoped.subcircuitId,
+      pcb_via_ids: smallViaIds,
+      message: `${fabricatorPreset}: ${smallViaIds.length} via(s) have a hole diameter below ${threshold} mm and incur an extra fabrication charge. Use a hole diameter of at least ${threshold} mm to avoid this charge.`,
     }),
   ]
 }
